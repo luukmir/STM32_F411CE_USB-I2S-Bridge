@@ -1063,6 +1063,11 @@ static uint8_t USBD_AUDIO_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum) {
     haudio->iso_cont.tx_flag = 0U;
     g_apple_dbg.tx_flag = 0U;
     ++g_apple_dbg.fb_data_in_cnt;
+
+    /* Immediately arm feedback for the next USB frame (covers both even/odd). */
+    if (haudio->alt_setting == 1U) {
+      Audio_QueueFeedbackPacket(pdev, haudio, Audio_GetClampedFeedbackRateQ14());
+    }
   }
   /* USER CODE END */
 
@@ -1249,7 +1254,7 @@ static uint8_t USBD_AUDIO_IsoINIncomplete(USBD_HandleTypeDef *pdev,
 
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
-  if (haudio != NULL) {
+  if ((haudio != NULL) && (epnum == (AUDIOInEpAdd & 0xFU))) {
     ++g_apple_dbg.iso_in_inc_cnt;
     haudio->iso_cont.fnsof = (USB_OTG_FS_DEVICE->DSTS & USB_OTG_DSTS_FNSOF) >> 8;
 
@@ -1257,6 +1262,11 @@ static uint8_t USBD_AUDIO_IsoINIncomplete(USBD_HandleTypeDef *pdev,
       haudio->iso_cont.tx_flag = 0U;
       g_apple_dbg.tx_flag = 0U;
       USBD_LL_FlushEP(pdev, AUDIOInEpAdd);
+    }
+
+    /* Immediately re-arm feedback for the next USB frame (covers both even/odd). */
+    if (haudio->alt_setting == 1U) {
+      Audio_QueueFeedbackPacket(pdev, haudio, Audio_GetClampedFeedbackRateQ14());
     }
   }
   /* USER CODE END */
