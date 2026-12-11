@@ -62,8 +62,10 @@ constexpr int32_t Q15Shift{15};
 } // namespace VolumeCurve
 
 namespace LinkSync {
-constexpr int16_t PatternWord{static_cast<int16_t>(0x96A5)};
+constexpr int16_t PatternWordLeft{static_cast<int16_t>(0x96A5)};
+constexpr int16_t PatternWordRight{static_cast<int16_t>(0x5A69)};
 constexpr uint32_t RetryChunksBeforeRestart{32};
+constexpr uint32_t ReadyDeassertHoldMs{2};
 } // namespace LinkSync
 } // namespace AudioConfig
 
@@ -114,6 +116,13 @@ static void setF411Ready(bool active) {
                     active ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
+static void fillDummyPatternBuffer(uint32_t start, uint32_t end) {
+  for (uint32_t i = start; i + 1U < end; i += 2U) {
+    txBuffer[i] = AudioConfig::LinkSync::PatternWordLeft;
+    txBuffer[i + 1U] = AudioConfig::LinkSync::PatternWordRight;
+  }
+}
+
 static bool restartI2STxDma() {
   auto *pTx{reinterpret_cast<uint16_t *>(txBuffer.data())};
 
@@ -121,6 +130,9 @@ static bool restartI2STxDma() {
   if (HAL_I2S_DMAStop(&hi2s1) != HAL_OK) {
     return false;
   }
+  // Hold READY low long enough for H723's 1ms SAI callback to observe disconnect.
+  HAL_Delay(AudioConfig::LinkSync::ReadyDeassertHoldMs);
+  fillDummyPatternBuffer(0, static_cast<uint32_t>(txBuffer.size()));
   if (HAL_I2S_Transmit_DMA(&hi2s1, pTx,
                            static_cast<uint16_t>(txBuffer.size())) != HAL_OK) {
     return false;
@@ -211,9 +223,7 @@ static void renderDummyAudioBlock(uint32_t start, uint32_t end) {
     gRequestTxRestart = 1U;
   }
 
-  for (uint32_t i = start; i < end; ++i) {
-    txBuffer[i] = AudioConfig::LinkSync::PatternWord;
-  }
+  fillDummyPatternBuffer(start, end);
 }
 
 static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
@@ -279,6 +289,8 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   setF411Ready(false);
+  HAL_Delay(AudioConfig::LinkSync::ReadyDeassertHoldMs);
+  fillDummyPatternBuffer(0, static_cast<uint32_t>(txBuffer.size()));
 
   auto *pTx{reinterpret_cast<uint16_t *>(txBuffer.data())};
   if (HAL_I2S_Transmit_DMA(&hi2s1, pTx,

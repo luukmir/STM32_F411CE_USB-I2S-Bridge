@@ -18,7 +18,7 @@ STM32F411CEU6（Cortex-M4F @ 96 MHz）上で **UAC 1.0 Asynchronous（非同期�
    - さらに `SET_INTERFACE(1, 1)` での即時プライミングと `DataIn` / `IsoINIncomplete` での全フレーム（偶数・奇数 100%）再投入により、厳格な **Apple（macOS / iOS）** および **Windows** の両方で初回再生から安定動作します。
 2. **I2S Slave TX 起動時のフレーム・ビットずれ防止（LinkSync ハンドシェイク）**
    - I2S Slave モードはマスター側クロック稼働中に DMA を開始すると、チャンネル反転やビットシフトによる爆音ノイズが起きることがあります。
-   - 本機はロック確立まで同期用ダミーパターン **`0x96A5`** を送出し、H723 側で正常アライメントを確認して `H723_READY_IN` (`PA1`) が High になるまで待機します。一定回数（32 ブロック）ロックしない場合は自動で I2S DMA をリスタートして位相を再整列し、ロック確立後にのみ USB 音声を送出します。
+   - 本機はロック確立まで L/R 独立の同期用ダミーパターン（L: **`0x96A5`** / R: **`0x5A69`**）を送出し、H723 側でビットずれ・L/R 反転がないことを確認して `H723_READY_IN` (`PA1`) が High になるまで待機します。一定回数（32 ブロック）ロックしない場合は READY を 2 ms Low 保持しつつ自動で I2S DMA をリスタートして位相を再整列し、ロック確立後にのみ USB 音声を送出します。
 
 ---
 
@@ -33,7 +33,7 @@ flowchart LR
         TIM3["TIM3 (Ext Clock 1)<br/>LRCLK 48kHz エッジ計測<br/>32 SOF ごとに IIR 算出"]
         RB["AudioRingBuffer<br/>(Lock-Free, 2048 samples = 1024 frames)<br/>半分(512 frames)で読み出し開始"]
         VOL["音量カーブ & 飽和処理<br/>-80..+6 dB / gamma 0.65 / Q15"]
-        SYNC["LinkSync ステート制御<br/>未ロック時: 0x96A5 送出 & DMA 自動リトライ"]
+        SYNC["LinkSync ステート制御<br/>未ロック時: 0x96A5/0x5A69 送出 & DMA 自動リトライ"]
         I2S["I2S1 (SPI1, Slave TX)<br/>16-bit extended / DMA2 Stream2 Circular"]
     end
 
@@ -84,16 +84,16 @@ sequenceDiagram
 
     Note over F411,H723: 起動・再同期時 (gStreamLockAcquired = 0)
     F411->>H723: F411_READY_OUT (PA2) = High
-    F411->>H723: I2S1 でダミーパターン 0x96A5 を連続送出
+    F411->>H723: I2S1 でダミーパターン (L: 0x96A5 / R: 0x5A69) を連続送出
 
-    alt 32 ブロック以内にロックできない場合 (ビット/フレームずれ)
-        F411-->>F411: F411_READY_OUT = Low → HAL_I2S_DMAStop → Transmit_DMA 再開 → High
+    alt 32 ブロック以内にロックできない場合 (ビットずれ / L・R反転)
+        F411-->>F411: F411_READY_OUT = Low (2ms保持) → HAL_I2S_DMAStop → バッファ再充填 → Transmit_DMA 再開 → High
     end
 
-    H723-->>H723: SAI1_A 受信データで 0x96A5 が 8 ブロック連続一致を確認
+    H723-->>H723: SAI1_A 受信データで (0x96A5, 0x5A69) が 8 ブロック連続一致を確認
     H723->>F411: H723_READY_OUT (PF7 → PA1) = High
-    Note over F411,H723: ロック確立 (gStreamLockAcquired = 1)
-    F411->>H723: USB 音声データ送出開始（H723 側で 20ms フェードイン）
+    F411->>H723: ダミー送出を停止し USB 音声ストリームへ切替
+    H723-->>H723: 受信ブロックからダミーパターンが完全に抜けたことを確認 → ロック確立 & 20ms フェードイン開始
 ```
 
 ---
