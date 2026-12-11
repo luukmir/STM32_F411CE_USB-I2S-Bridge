@@ -71,9 +71,6 @@ volatile uint32_t g_debug_samples_in = 0;
 volatile uint32_t g_debug_samples_out = 0;
 volatile uint32_t g_debug_dma_half_callbacks = 0;
 volatile uint32_t g_debug_dma_full_callbacks = 0;
-volatile uint32_t g_dbg_rx_avail_frames = 0;
-volatile uint32_t g_dbg_rx_is_ready = 0;
-volatile uint32_t g_dbg_tx_nonzero_blocks = 0;
 
 /* USER CODE END PD */
 
@@ -225,22 +222,11 @@ static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
   const uint32_t numSamples{end - start};
   rxBuffer.read(tempBuf.data(), numSamples);
   g_debug_samples_out += numSamples;
-  g_dbg_rx_avail_frames = static_cast<uint32_t>(rxBuffer.getAvailableFrames());
-  g_dbg_rx_is_ready = rxBuffer.getIsReady() ? 1U : 0U;
 
   const uint32_t gainQ15 = (gUsbMute != 0U) ? 0U : gUsbGainQ15;
-  bool hasNonZero = false;
 
   for (uint32_t i = start, j = 0; i < end; ++i, ++j) {
-    const int16_t outSample = scaleAndSaturateSampleQ15(tempBuf[j], gainQ15);
-    txBuffer[i] = outSample;
-    if (outSample != 0) {
-      hasNonZero = true;
-    }
-  }
-
-  if (hasNonZero) {
-    ++g_dbg_tx_nonzero_blocks;
+    txBuffer[i] = scaleAndSaturateSampleQ15(tempBuf[j], gainQ15);
   }
 }
 

@@ -139,53 +139,6 @@ volatile uint32_t g_debug_feedback_packets = 0;
 volatile uint32_t g_debug_packet_bytes = 0;
 volatile uint32_t g_usb_sof_count = 0;
 
-typedef struct {
-  uint8_t bmRequest;
-  uint8_t bRequest;
-  uint16_t wValue;
-  uint16_t wIndex;
-  uint16_t wLength;
-  uint8_t ret;
-  uint8_t pad;
-} AudioSetupLogEntry_t;
-
-typedef struct {
-  uint32_t init_cnt;
-  uint32_t deinit_cnt;
-  uint32_t setup_cnt;
-  uint32_t setup_stall_cnt;
-  uint8_t last_stall_bmreq;
-  uint8_t last_stall_breq;
-  uint16_t last_stall_wval;
-  uint16_t last_stall_widx;
-  uint32_t set_if_cnt;
-  uint32_t set_if_alt0_cnt;
-  uint32_t set_if_alt1_cnt;
-  uint32_t alt_setting;
-  uint32_t get_cur_cnt;
-  uint32_t set_cur_cnt;
-  uint32_t get_min_cnt;
-  uint32_t get_max_cnt;
-  uint32_t get_res_cnt;
-  uint8_t mute_val;
-  int16_t vol_db_256;
-  uint32_t data_out_cnt;
-  uint32_t data_out_nonzero_cnt;
-  uint32_t data_out_zlp_cnt;
-  uint32_t iso_out_inc_cnt;
-  uint32_t cmd_start_cnt;
-  uint32_t haudio_offset;
-  uint16_t haudio_wr_ptr;
-  uint8_t tx_flag;
-  uint32_t fb_tx_ok_cnt;
-  uint32_t fb_data_in_cnt;
-  uint32_t iso_in_inc_cnt;
-  uint32_t setup_log_idx;
-  AudioSetupLogEntry_t setup_log[16];
-} AppleUsbDebug_t;
-
-volatile AppleUsbDebug_t g_apple_dbg;
-
 #ifdef USE_USBD_COMPOSITE
 #define AUDIO_PACKET_SZE_WORD(frq)     (uint32_t)((((frq) * 2U * 2U)/1000U))
 #endif /* USE_USBD_COMPOSITE  */
@@ -589,8 +542,6 @@ static void Audio_QueueFeedbackPacket(USBD_HandleTypeDef *pdev,
 
   if (USBD_LL_Transmit(pdev, AUDIOInEpAdd, fb_buf, 3U) == USBD_OK) {
     haudio->iso_cont.tx_flag = 1U;
-    g_apple_dbg.tx_flag = 1U;
-    ++g_apple_dbg.fb_tx_ok_cnt;
     ++g_debug_feedback_packets;
   }
 }
@@ -727,14 +678,6 @@ static uint8_t USBD_AUDIO_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
   haudio->iso_cont.tx_flag = 0U;
   haudio->iso_cont.ofs_packet = 0;
 
-  ++g_apple_dbg.init_cnt;
-  g_apple_dbg.alt_setting = haudio->alt_setting;
-  g_apple_dbg.haudio_offset = (uint32_t)haudio->offset;
-  g_apple_dbg.haudio_wr_ptr = haudio->wr_ptr;
-  g_apple_dbg.tx_flag = haudio->iso_cont.tx_flag;
-  g_apple_dbg.mute_val = audio_cur_mute;
-  g_apple_dbg.vol_db_256 = audio_cur_volume_db_256;
-
   /* USER CODE END */
 
   /* Initialize the Audio output Hardware layer */
@@ -774,10 +717,8 @@ static uint8_t USBD_AUDIO_DeInit(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
 #endif /* USE_USBD_COMPOSITE */
 
   /* USER CODE BEGIN */
-	++g_apple_dbg.deinit_cnt;
 	if (haudio != NULL) {
 		haudio->iso_cont.tx_flag = 0U;
-		g_apple_dbg.tx_flag = 0U;
 	}
 	/* USER CODE END */
 
@@ -828,35 +769,28 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
     return (uint8_t)USBD_FAIL;
   }
 
-  ++g_apple_dbg.setup_cnt;
-
   switch (req->bmRequest & USB_REQ_TYPE_MASK)
   {
     case USB_REQ_TYPE_CLASS:
       switch (req->bRequest)
       {
         case AUDIO_REQ_GET_CUR:
-          ++g_apple_dbg.get_cur_cnt;
           AUDIO_REQ_GetCurrent(pdev, req);
           break;
 
         case AUDIO_REQ_GET_MIN:
-          ++g_apple_dbg.get_min_cnt;
           AUDIO_REQ_GetMin(pdev, req);
           break;
 
         case AUDIO_REQ_GET_MAX:
-          ++g_apple_dbg.get_max_cnt;
           AUDIO_REQ_GetMax(pdev, req);
           break;
 
         case AUDIO_REQ_GET_RES:
-          ++g_apple_dbg.get_res_cnt;
           AUDIO_REQ_GetRes(pdev, req);
           break;
 
         case AUDIO_REQ_SET_CUR:
-          ++g_apple_dbg.set_cur_cnt;
           AUDIO_REQ_SetCurrent(pdev, req);
           break;
 
@@ -912,7 +846,6 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
           break;
 
         case USB_REQ_SET_INTERFACE:
-          ++g_apple_dbg.set_if_cnt;
           if (pdev->dev_state == USBD_STATE_CONFIGURED)
           {
             const uint8_t if_num = (uint8_t)(req->wIndex & 0xFFU);
@@ -925,17 +858,13 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
             else if ((if_num == 0x01U) && (alt_num <= 0x01U))
             {
               haudio->alt_setting = alt_num;
-              g_apple_dbg.alt_setting = haudio->alt_setting;
 
               if (alt_num == 0U)
               {
-                ++g_apple_dbg.set_if_alt0_cnt;
                 haudio->wr_ptr = 0U;
                 haudio->rd_ptr = 0U;
                 haudio->rd_enable = 0U;
                 haudio->offset = AUDIO_OFFSET_NONE;
-                g_apple_dbg.haudio_wr_ptr = 0U;
-                g_apple_dbg.haudio_offset = (uint32_t)haudio->offset;
 
                 ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
                     ->AudioCmd(&haudio->buffer[0], 0U, AUDIO_CMD_STOP);
@@ -948,18 +877,14 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
                                                    USB_OTG_OUT_ENDPOINT_BASE +
                                                    (out_epnum * USB_OTG_EP_REG_SIZE));
 
-                ++g_apple_dbg.set_if_alt1_cnt;
                 haudio->wr_ptr = 0U;
                 haudio->rd_ptr = 0U;
                 haudio->rd_enable = 0U;
                 haudio->offset = AUDIO_OFFSET_NONE;
-                g_apple_dbg.haudio_wr_ptr = 0U;
-                g_apple_dbg.haudio_offset = (uint32_t)haudio->offset;
 
                 ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
                     ->AudioCmd(&haudio->buffer[0], AUDIO_TOTAL_BUF_SIZE / 2U,
                                AUDIO_CMD_START);
-                ++g_apple_dbg.cmd_start_cnt;
 
                 /* Arm OUT EP if not already enabled. */
                 if ((out_ep->DOEPCTL & USB_OTG_DOEPCTL_EPENA) == 0U)
@@ -1004,26 +929,6 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
       break;
   }
 
-  {
-    uint32_t log_slot = g_apple_dbg.setup_log_idx & 0x0FU;
-    g_apple_dbg.setup_log[log_slot].bmRequest = req->bmRequest;
-    g_apple_dbg.setup_log[log_slot].bRequest = req->bRequest;
-    g_apple_dbg.setup_log[log_slot].wValue = req->wValue;
-    g_apple_dbg.setup_log[log_slot].wIndex = req->wIndex;
-    g_apple_dbg.setup_log[log_slot].wLength = req->wLength;
-    g_apple_dbg.setup_log[log_slot].ret = (uint8_t)ret;
-    ++g_apple_dbg.setup_log_idx;
-  }
-
-  if (ret != USBD_OK)
-  {
-    ++g_apple_dbg.setup_stall_cnt;
-    g_apple_dbg.last_stall_bmreq = req->bmRequest;
-    g_apple_dbg.last_stall_breq = req->bRequest;
-    g_apple_dbg.last_stall_wval = req->wValue;
-    g_apple_dbg.last_stall_widx = req->wIndex;
-  }
-
   return (uint8_t)ret;
 }
 
@@ -1061,8 +966,6 @@ static uint8_t USBD_AUDIO_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum) {
 
   if (epnum == (AUDIOInEpAdd & 0xFU)) {
     haudio->iso_cont.tx_flag = 0U;
-    g_apple_dbg.tx_flag = 0U;
-    ++g_apple_dbg.fb_data_in_cnt;
 
     /* Immediately arm feedback for the next USB frame (covers both even/odd). */
     if (haudio->alt_setting == 1U) {
@@ -1098,7 +1001,6 @@ static uint8_t USBD_AUDIO_EP0_RxReady(USBD_HandleTypeDef *pdev)
       if (haudio->control.cs == AUDIO_CONTROL_MUTE)
       {
         audio_cur_mute = haudio->control.data[0];
-        g_apple_dbg.mute_val = audio_cur_mute;
         ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])->MuteCtl(audio_cur_mute);
       }
       else if ((haudio->control.cs == AUDIO_CONTROL_VOLUME) && (haudio->control.len >= 2U))
@@ -1116,7 +1018,6 @@ static uint8_t USBD_AUDIO_EP0_RxReady(USBD_HandleTypeDef *pdev)
         }
 
         audio_cur_volume_db_256 = vol_db_256;
-        g_apple_dbg.vol_db_256 = audio_cur_volume_db_256;
         ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])->VolumeCtl(0U);
       }
 
@@ -1255,12 +1156,10 @@ static uint8_t USBD_AUDIO_IsoINIncomplete(USBD_HandleTypeDef *pdev,
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
   if ((haudio != NULL) && (epnum == (AUDIOInEpAdd & 0xFU))) {
-    ++g_apple_dbg.iso_in_inc_cnt;
     haudio->iso_cont.fnsof = (USB_OTG_FS_DEVICE->DSTS & USB_OTG_DSTS_FNSOF) >> 8;
 
     if (haudio->iso_cont.tx_flag == 1U) {
       haudio->iso_cont.tx_flag = 0U;
-      g_apple_dbg.tx_flag = 0U;
       USBD_LL_FlushEP(pdev, AUDIOInEpAdd);
     }
 
@@ -1292,7 +1191,6 @@ static uint8_t USBD_AUDIO_IsoOutIncomplete(USBD_HandleTypeDef *pdev,
 
   /* USER CODE BEGIN */
   /* Do NOT flush shared RX FIFO (USB_FlushRxFifo would drop EP0 packets). */
-  ++g_apple_dbg.iso_out_inc_cnt;
   /* USER CODE END */
 
   /* Re-arm Out endpoint only while streaming (Alt 1). */
@@ -1325,19 +1223,6 @@ static uint8_t USBD_AUDIO_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
   if (epnum == (AUDIOOutEpAdd & 0xFU)) {
     PacketSize = (uint16_t)USBD_LL_GetRxDataSize(pdev, epnum);
 
-    ++g_apple_dbg.data_out_cnt;
-    if (PacketSize == 0U) {
-      ++g_apple_dbg.data_out_zlp_cnt;
-    } else {
-      const uint8_t *pkt = &haudio->buffer[haudio->wr_ptr];
-      for (uint16_t i = 0U; i < PacketSize; ++i) {
-        if (pkt[i] != 0U) {
-          ++g_apple_dbg.data_out_nonzero_cnt;
-          break;
-        }
-      }
-    }
-
     g_debug_packet_bytes += PacketSize;
     g_fb_debug.last_pkt_size = PacketSize;
     if (PacketSize == 192U) {
@@ -1356,8 +1241,6 @@ static uint8_t USBD_AUDIO_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
     if ((haudio->wr_ptr + AUDIO_OUT_PACKET) > AUDIO_TOTAL_BUF_SIZE) {
       haudio->wr_ptr = 0U;
     }
-
-    g_apple_dbg.haudio_wr_ptr = haudio->wr_ptr;
 
     if (haudio->rd_enable == 0U) {
       if (haudio->wr_ptr == (AUDIO_TOTAL_BUF_SIZE / 2U)) haudio->rd_enable = 1U;
