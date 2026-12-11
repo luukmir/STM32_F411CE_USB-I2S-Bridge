@@ -1,0 +1,136 @@
+# USB-I2S_Bridge — STM32F411CE 非同期 USB Audio → I2S Slave ブリッジ
+
+**USB-I2S_Bridge** は、メインのデジタルオーディオミキサー **`MXC-03`（STM32H723ZG）** に対して複数の USB ホスト機器（iPhone / iPad / PC / コンソール機など）を同時接続するための **専用 USB Audio → I2S 変換ブリッジ** です。
+
+STM32F411CEU6（Cortex-M4F @ 96 MHz）上で **UAC 1.0 Asynchronous（非同期）USB スピーカー** として動作し、メイン機（H723）から供給される I2S マスタークロックに完全同期して PCM 音声を転送します。
+
+---
+
+## なぜ独立したサブマイコン（F411）を用意したのか？
+
+1 つのマイコンでは USB デバイスポートが 1 系統に限られるため、本システムでは「1 ホスト＝1 つの軽量な USB-I2S ブリッジ」をモジュール化し、メイン機（H723）の SAI スレーブ入力（`SAI1_A` / `SAI1_B`）へデジタル直結する構成を採っています。
+
+この構成で問題になる **2 つのハードウェア課題** を本ファームウェアで解決しています。
+
+1. **H723 マスタークロックへの非同期 USB 追従（Feedback 制御）**
+   - ホスト PC / スマホの USB クロック（1 ms SOF）と H723 のオーディオクロック（48 kHz）には必ず微小な周波数差（数十〜数百 ppm）があり、放置すると数分ごとにバッファのオーバーラン／アンダーラン（プチノイズ）が発生します。
+   - 本機は H723 から供給される I2S の WS（LRCLK, 48 kHz）を **`TIM3`（External Clock Mode 1）** で直接カウントし、USB SOF 32 回（32 ms）ごとに正確な実測レートを算出＋リングバッファ残量トリムを加算して、USB Feedback Endpoint (`0x81`, 10.14 固定小数点) 経由でホストへ送信レートを動的制御させます。
+   - さらに `SET_INTERFACE(1, 1)` での即時プライミングと `DataIn` / `IsoINIncomplete` での全フレーム（偶数・奇数 100%）再投入により、厳格な **Apple（macOS / iOS）** および **Windows** の両方で初回再生から安定動作します。
+2. **I2S Slave TX 起動時のフレーム・ビットずれ防止（LinkSync ハンドシェイク）**
+   - I2S Slave モードはマスター側クロック稼働中に DMA を開始すると、チャンネル反転やビットシフトによる爆音ノイズが起きることがあります。
+   - 本機はロック確立まで同期用ダミーパターン **`0x96A5`** を送出し、H723 側で正常アライメントを確認して `H723_READY_IN` (`PA1`) が High になるまで待機します。一定回数（32 ブロック）ロックしない場合は自動で I2S DMA をリスタートして位相を再整列し、ロック確立後にのみ USB 音声を送出します。
+
+---
+
+## システム内での位置づけ・信号フロー
+
+```mermaid
+flowchart LR
+    Host["USB ホスト<br/>(iPhone / iPad / Mac / Windows / Console)"]
+
+    subgraph F411["USB-I2S_Bridge (STM32F411CE @ 96 MHz)"]
+        USB["USB_OTG_FS (UAC 1.0 Async)<br/>EP 0x01 OUT: 48kHz 16bit Stereo<br/>EP 0x81 IN: 10.14 Feedback (4ms)<br/>Feature Unit: Mute / Volume"]
+        TIM3["TIM3 (Ext Clock 1)<br/>LRCLK 48kHz エッジ計測<br/>32 SOF ごとに IIR 算出"]
+        RB["AudioRingBuffer<br/>(Lock-Free, 2048 samples = 1024 frames)<br/>半分(512 frames)で読み出し開始"]
+        VOL["音量カーブ & 飽和処理<br/>-80..+6 dB / gamma 0.65 / Q15"]
+        SYNC["LinkSync ステート制御<br/>未ロック時: 0x96A5 送出 & DMA 自動リトライ"]
+        I2S["I2S1 (SPI1, Slave TX)<br/>16-bit extended / DMA2 Stream2 Circular"]
+    end
+
+    H723["メイン機: MXC-03 (STM32H723ZG)<br/>SAI4 Master Clock / SAI1_A Slave RX"]
+
+    Host <-->|"USB Audio OUT + Feedback IN"| USB
+    USB -->|"rxBufferWrite (ロック後)"| RB --> VOL --> SYNC --> I2S
+    I2S -->|"I2S1_SD (PB5) + F411_READY_OUT (PA2)"| H723
+    H723 -->|"WS(LRCLK) / CK(BCLK) + H723_READY_IN (PA1)"| I2S
+    H723 -.->|"WS(LRCLK) 分岐入力"| TIM3 -.->|"実測クロックレート"| USB
+```
+
+---
+
+## ハードウェア・ファームウェア仕様
+
+| 項目 | 仕様（実コード準拠） |
+|---|---|
+| **MCU** | STM32F411CEU6（Cortex-M4F、Flash 512 KB / SRAM 128 KB） |
+| **システムクロック** | **96 MHz**（HSE 25 MHz → PLL: M=25, N=192, P=2, Q=4 → USB 48 MHz） |
+| **USB Audio 規格** | UAC 1.0 Asynchronous（48 kHz / 16-bit / Stereo、Full-Speed） |
+| **USB Feedback 仕様** | EP `0x81` ISO IN（3 byte, 10.14 固定小数点, `bInterval = 1`, `bRefresh = 2` = 4 ms）<br/>- 計測窓: 32 SOF (32 ms) ごとに `TIM3->CNT` 差分から IIR 算出（異常値ガード `1408..1664`、出力 `[47kHz, 49kHz]` クランプ）<br/>- バッファ残量トリム: 目標 `512 frames` からの偏差補正（`alt_setting == 1 && available > 0` 時のみ有効） |
+| **USB 音量・ミュート** | Feature Unit によるホスト音量・ミュート制御に対応<br/>- 範囲: `-80 dB .. +6 dB`（`0.5 dB` ステップ、1/256 dB 表現）<br/>- ガンマ `0.65` のカーブ補正で聴感上の操作性を改善し、Q15 固定小数点乗算＋int16 飽和演算で適用 |
+| **I2S 出力** | `SPI1 / I2S1`: **Slave TX**, Philips Standard, **16-bit Extended**（32-bit フレーム中 16-bit データ）, 48 kHz<br/>- `DMA2_Stream2` Circular モード（ダブルバッファ: 48 frames × 2 = 1 ms 周期割込） |
+| **リングバッファ** | `AudioRingBuffer<int16_t, 2048>`（`std::atomic` ロックフリー、1024 ステレオフレーム ≒ 21.3 ms）<br/>- 半分（512 フレーム ≒ 10.7 ms）到達で `isReady_ = true`、アンダーラン時は無音補完＆再プリバッファ |
+| **開発言語・環境** | C++14（アプリ・リングバッファ・音量計算）+ C11（HAL / USB Middleware）、STM32CubeIDE 1.17.0 |
+
+---
+
+## ピン割り当て（CubeMX / `stm32f4xx_hal_msp.c` 準拠）
+
+| 機能 | ペリフェラル | ピン | 接続先（`MXC-03` 側など） |
+|---|---|---|---|
+| **USB Audio** | `USB_OTG_FS` | `PA11` (`DM`), `PA12` (`DP`), `PA8` (`SOF`) | USB ホスト（スマホ / PC / コンソール） |
+| **I2S Slave TX** | `SPI1 / I2S1` | `PA15` (`WS` / LRCLK), `PB3` (`CK` / BCLK), `PB5` (`SD` / Data Out) | H723 `SAI4_FS_A` (`PE4`), `SAI4_SCK_A` (`PE5`), `SAI1_SD_A` (`PD6`) |
+| **LRCLK 周波数計測** | `TIM3` (Ext Clock 1) | `PB4` (`TIM3_CH1`) | H723 `SAI4_FS_A`（`PA15` と並列接続） |
+| **LinkSync 入力** | `GPIO Input (Pull-Down)` | `PA1` (`H723_READY_IN`) | H723 `PF7` (`H723_READY_OUT`) |
+| **LinkSync 出力** | `GPIO Output (Push-Pull)` | `PA2` (`F411_READY_OUT`) | H723 `PF8` (`F411_READY_IN`) |
+
+---
+
+## LinkSync 同期シーケンス（F411 ↔ H723）
+
+```mermaid
+sequenceDiagram
+    participant F411 as USB-I2S_Bridge (F411)
+    participant H723 as MXC-03 (H723)
+
+    Note over F411,H723: 起動・再同期時 (gStreamLockAcquired = 0)
+    F411->>H723: F411_READY_OUT (PA2) = High
+    F411->>H723: I2S1 でダミーパターン 0x96A5 を連続送出
+
+    alt 32 ブロック以内にロックできない場合 (ビット/フレームずれ)
+        F411-->>F411: F411_READY_OUT = Low → HAL_I2S_DMAStop → Transmit_DMA 再開 → High
+    end
+
+    H723-->>H723: SAI1_A 受信データで 0x96A5 が 8 ブロック連続一致を確認
+    H723->>F411: H723_READY_OUT (PF7 → PA1) = High
+    Note over F411,H723: ロック確立 (gStreamLockAcquired = 1)
+    F411->>H723: USB 音声データ送出開始（H723 側で 20ms フェードイン）
+```
+
+---
+
+## ディレクトリ構成
+
+```text
+USB-I2S_Bridge/
+├── Core/
+│   ├── Inc/
+│   │   ├── audio_ring_buffer.hpp   # std::atomic ロックフリー・リングバッファ (2048 samples)
+│   │   └── main.h                  # LinkSync GPIO ピン定義等
+│   └── Src/
+│       ├── main.cpp                # I2S1 DMA 処理、LinkSync、音量カーブ変換、TIM3 初期化
+│       ├── stm32f4xx_hal_msp.c     # I2S1 / DMA2 / TIM3 の GPIO・クロック設定
+│       └── stm32f4xx_it.c          # OTG_FS / DMA2_Stream2 割り込みハンドラ
+├── Middlewares/ST/STM32_USB_Device_Library/Class/AUDIO/
+│   ├── Inc/usbd_audio.h            # UAC 1.0 定義（Mute/Volume + Feedback 拡張）
+│   └── Src/usbd_audio.c            # UAC 1.0 Async + TIM3/SOF Feedback + Alt切替制御
+├── USB_DEVICE/
+│   ├── App/usbd_audio_if.c         # USB 受信・Mute/Volume コールバック → main.cpp 橋渡し
+│   ├── App/usbd_desc.c             # USB デバイスディスクリプタ（Product: "MXC-03"）
+│   └── Target/usbd_conf.c          # USB_OTG_FS FIFO 設定 (RX:0x80, TX0:0x40, TX1:0x80)
+└── USB-I2S_Bridge.ioc              # STM32CubeMX 構成ファイル
+```
+
+---
+
+## ビルド・書き込み方法
+
+1. **STM32CubeIDE 1.17.0** で本プロジェクト（`USB-I2S_Bridge`）を開く。
+2. `Project → Build All` でビルド。
+3. ST-Link で STM32F411CE ボードへ書き込み・実行（`MXC-03` から I2S クロックが供給されると自動で LinkSync が確立し、USB オーディオ再生が可能になります）。
+
+---
+
+## 動作確認済み環境・既知の課題
+
+- **動作確認済みホスト**：Windows 11 / Apple デバイス（iOS / macOS — 初回再生から 4 ms 周期 Feedback 同期を確認済み）
+- **既知の課題**：PS4 や Nintendo Switch などのコンソール機は UAC 1.0 の非同期 Feedback に対応していないため、Feedback 非対応ホストを自動判定してソフトウェア側でクロック差を吸収する仕組みを今後追加予定。
