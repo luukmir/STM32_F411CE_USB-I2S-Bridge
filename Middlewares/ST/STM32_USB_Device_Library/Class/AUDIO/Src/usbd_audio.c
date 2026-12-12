@@ -63,7 +63,6 @@ EndBSPDependencies */
 #include "usbd_audio.h"
 #include "usbd_ctlreq.h"
 
-extern DMA_HandleTypeDef hdma_tim2_ch1;
 extern TIM_HandleTypeDef htim3;
 
 extern int32_t rxBufferGetAvailableFrames(void);
@@ -137,7 +136,6 @@ volatile uint32_t g_debug_window_packet_bytes = 0;
 volatile uint32_t g_debug_sof_callbacks = 0;
 volatile uint32_t g_debug_feedback_packets = 0;
 volatile uint32_t g_debug_packet_bytes = 0;
-volatile uint32_t g_usb_sof_count = 0;
 
 #ifdef USE_USBD_COMPOSITE
 #define AUDIO_PACKET_SZE_WORD(frq)     (uint32_t)((((frq) * 2U * 2U)/1000U))
@@ -513,7 +511,7 @@ static void Audio_QueueFeedbackPacket(USBD_HandleTypeDef *pdev,
   ((USB_OTG_DeviceTypeDef *)((uint32_t)USB_OTG_FS + USB_OTG_DEVICE_BASE))
 #endif
 
-  if (haudio->iso_cont.tx_flag != 0U) {
+  if (haudio->fb_tx_busy != 0U) {
     return;
   }
 
@@ -541,7 +539,7 @@ static void Audio_QueueFeedbackPacket(USBD_HandleTypeDef *pdev,
   fb_buf[3] = 0x00U;
 
   if (USBD_LL_Transmit(pdev, AUDIOInEpAdd, fb_buf, 3U) == USBD_OK) {
-    haudio->iso_cont.tx_flag = 1U;
+    haudio->fb_tx_busy = 1U;
     ++g_debug_feedback_packets;
   }
 }
@@ -665,20 +663,7 @@ static uint8_t USBD_AUDIO_Init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
   /* USER CODE END */
 
   haudio->alt_setting = 0U;
-  haudio->offset = AUDIO_OFFSET_NONE;
-  haudio->wr_ptr = 0U;
-  haudio->rd_ptr = 0U;
-  haudio->rd_enable = 0U;
-
-  /* USER CODE BEGIN */
-  /* User customization: initialize async feedback controller state. */
-  haudio->iso_cont.fs = USBD_AUDIO_FREQ;
-  haudio->iso_cont.fnsof = 0U;
-  haudio->iso_cont.usbintn = 0U;
-  haudio->iso_cont.tx_flag = 0U;
-  haudio->iso_cont.ofs_packet = 0;
-
-  /* USER CODE END */
+  haudio->fb_tx_busy = 0U;
 
   /* Initialize the Audio output Hardware layer */
   if (((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])->Init(USBD_AUDIO_FREQ,
@@ -717,10 +702,10 @@ static uint8_t USBD_AUDIO_DeInit(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
 #endif /* USE_USBD_COMPOSITE */
 
   /* USER CODE BEGIN */
-	if (haudio != NULL) {
-		haudio->iso_cont.tx_flag = 0U;
-	}
-	/* USER CODE END */
+  if (haudio != NULL) {
+    haudio->fb_tx_busy = 0U;
+  }
+  /* USER CODE END */
 
   /* Close EP OUT */
   (void)USBD_LL_CloseEP(pdev, AUDIOOutEpAdd);
@@ -861,13 +846,8 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
 
               if (alt_num == 0U)
               {
-                haudio->wr_ptr = 0U;
-                haudio->rd_ptr = 0U;
-                haudio->rd_enable = 0U;
-                haudio->offset = AUDIO_OFFSET_NONE;
-
                 ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
-                    ->AudioCmd(&haudio->buffer[0], 0U, AUDIO_CMD_STOP);
+                    ->AudioCmd(haudio->buffer, 0U, AUDIO_CMD_STOP);
               }
               else
               {
@@ -877,13 +857,8 @@ static uint8_t USBD_AUDIO_Setup(USBD_HandleTypeDef *pdev,
                                                    USB_OTG_OUT_ENDPOINT_BASE +
                                                    (out_epnum * USB_OTG_EP_REG_SIZE));
 
-                haudio->wr_ptr = 0U;
-                haudio->rd_ptr = 0U;
-                haudio->rd_enable = 0U;
-                haudio->offset = AUDIO_OFFSET_NONE;
-
                 ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
-                    ->AudioCmd(&haudio->buffer[0], AUDIO_TOTAL_BUF_SIZE / 2U,
+                    ->AudioCmd(haudio->buffer, AUDIO_OUT_PACKET,
                                AUDIO_CMD_START);
 
                 /* Arm OUT EP if not already enabled. */
@@ -965,7 +940,7 @@ static uint8_t USBD_AUDIO_DataIn(USBD_HandleTypeDef *pdev, uint8_t epnum) {
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
   if (epnum == (AUDIOInEpAdd & 0xFU)) {
-    haudio->iso_cont.tx_flag = 0U;
+    haudio->fb_tx_busy = 0U;
 
     /* Immediately arm feedback for the next USB frame (covers both even/odd). */
     if (haudio->alt_setting == 1U) {
@@ -1068,75 +1043,6 @@ static uint8_t USBD_AUDIO_SOF(USBD_HandleTypeDef *pdev) {
 }
 
 /**
-  * @brief  USBD_AUDIO_SOF
-  *         handle SOF event
-  * @param  pdev: device instance
-  * @param  offset: audio offset
-  * @retval status
-  */
-void USBD_AUDIO_Sync(USBD_HandleTypeDef *pdev, AUDIO_OffsetTypeDef offset)
-{
-  USBD_AUDIO_HandleTypeDef *haudio;
-  uint32_t BufferSize = AUDIO_TOTAL_BUF_SIZE / 2U;
-
-  if (pdev->pClassDataCmsit[pdev->classId] == NULL)
-  {
-    return;
-  }
-
-  haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
-
-  haudio->offset = offset;
-
-  if (haudio->rd_enable == 1U)
-  {
-    haudio->rd_ptr += (uint16_t)BufferSize;
-
-    if (haudio->rd_ptr == AUDIO_TOTAL_BUF_SIZE)
-    {
-      /* roll back */
-      haudio->rd_ptr = 0U;
-    }
-  }
-
-  if (haudio->rd_ptr > haudio->wr_ptr)
-  {
-    if ((haudio->rd_ptr - haudio->wr_ptr) < AUDIO_OUT_PACKET)
-    {
-      BufferSize += 4U;
-    }
-    else
-    {
-      if ((haudio->rd_ptr - haudio->wr_ptr) > (AUDIO_TOTAL_BUF_SIZE - AUDIO_OUT_PACKET))
-      {
-        BufferSize -= 4U;
-      }
-    }
-  }
-  else
-  {
-    if ((haudio->wr_ptr - haudio->rd_ptr) < AUDIO_OUT_PACKET)
-    {
-      BufferSize -= 4U;
-    }
-    else
-    {
-      if ((haudio->wr_ptr - haudio->rd_ptr) > (AUDIO_TOTAL_BUF_SIZE - AUDIO_OUT_PACKET))
-      {
-        BufferSize += 4U;
-      }
-    }
-  }
-
-  if (haudio->offset == AUDIO_OFFSET_FULL)
-  {
-    ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])->AudioCmd(&haudio->buffer[0],
-                                                                        BufferSize, AUDIO_CMD_PLAY);
-    haudio->offset = AUDIO_OFFSET_NONE;
-  }
-}
-
-/**
   * @brief  USBD_AUDIO_IsoINIncomplete
   *         handle data ISO IN Incomplete event
   * @param  pdev: device instance
@@ -1156,10 +1062,8 @@ static uint8_t USBD_AUDIO_IsoINIncomplete(USBD_HandleTypeDef *pdev,
   haudio = (USBD_AUDIO_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
   if ((haudio != NULL) && (epnum == (AUDIOInEpAdd & 0xFU))) {
-    haudio->iso_cont.fnsof = (USB_OTG_FS_DEVICE->DSTS & USB_OTG_DSTS_FNSOF) >> 8;
-
-    if (haudio->iso_cont.tx_flag == 1U) {
-      haudio->iso_cont.tx_flag = 0U;
+    if (haudio->fb_tx_busy != 0U) {
+      haudio->fb_tx_busy = 0U;
       USBD_LL_FlushEP(pdev, AUDIOInEpAdd);
     }
 
@@ -1195,8 +1099,7 @@ static uint8_t USBD_AUDIO_IsoOutIncomplete(USBD_HandleTypeDef *pdev,
 
   /* Re-arm Out endpoint only while streaming (Alt 1). */
   if (haudio->alt_setting == 1U) {
-    (void)USBD_LL_PrepareReceive(pdev, epnum, &haudio->buffer[haudio->wr_ptr],
-                                 AUDIO_OUT_PACKET);
+    (void)USBD_LL_PrepareReceive(pdev, epnum, haudio->buffer, AUDIO_OUT_PACKET);
   }
 
   return (uint8_t)USBD_OK;
@@ -1234,20 +1137,11 @@ static uint8_t USBD_AUDIO_DataOut(USBD_HandleTypeDef *pdev, uint8_t epnum) {
     }
 
     ((USBD_AUDIO_ItfTypeDef *)pdev->pUserData[pdev->classId])
-        ->PeriodicTC(&haudio->buffer[haudio->wr_ptr], PacketSize, AUDIO_OUT_TC);
-
-    haudio->wr_ptr += PacketSize;
-
-    if ((haudio->wr_ptr + AUDIO_OUT_PACKET) > AUDIO_TOTAL_BUF_SIZE) {
-      haudio->wr_ptr = 0U;
-    }
-
-    if (haudio->rd_enable == 0U) {
-      if (haudio->wr_ptr == (AUDIO_TOTAL_BUF_SIZE / 2U)) haudio->rd_enable = 1U;
-    }
+        ->PeriodicTC(haudio->buffer, PacketSize, AUDIO_OUT_TC);
 
     if (haudio->alt_setting == 1U) {
-      (void)USBD_LL_PrepareReceive(pdev, AUDIOOutEpAdd, &haudio->buffer[haudio->wr_ptr], AUDIO_OUT_PACKET);
+      (void)USBD_LL_PrepareReceive(pdev, AUDIOOutEpAdd, haudio->buffer,
+                                   AUDIO_OUT_PACKET);
     }
   }
   return (uint8_t)USBD_OK;

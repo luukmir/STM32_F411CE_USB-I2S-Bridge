@@ -23,9 +23,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "audio_ring_buffer.hpp"
+#include "link_sync.hpp"
+#include "volume_curve.hpp"
 
 #include <array>
-#include <cmath>
 #include <cstdint>
 
 /* USER CODE END Includes */
@@ -45,28 +46,6 @@ constexpr uint32_t SamplesPerBlock{FramesPerBlock * Channels};
 constexpr uint32_t DMABufferSize{SamplesPerBlock * 2};
 constexpr uint32_t HalfDMABufferSize{DMABufferSize / 2};
 constexpr uint32_t USBRingBufferSize{2048};
-
-namespace VolumeCurve {
-constexpr int16_t MinDb256{-20480};
-constexpr int16_t MaxDb256{1536};
-constexpr float MinDb{-80.0f};
-constexpr float MaxDb{6.0f};
-constexpr float LiftGamma{0.65f};
-
-constexpr uint32_t Q15Unity{32768U};
-constexpr uint32_t Q15Max{65535U};
-constexpr int32_t AudioSampleMin{-32768};
-constexpr int32_t AudioSampleMax{32767};
-constexpr int32_t Q15RoundOffset{1 << 14};
-constexpr int32_t Q15Shift{15};
-} // namespace VolumeCurve
-
-namespace LinkSync {
-constexpr int16_t PatternWordLeft{static_cast<int16_t>(0x96A5)};
-constexpr int16_t PatternWordRight{static_cast<int16_t>(0x5A69)};
-constexpr uint32_t RetryChunksBeforeRestart{32};
-constexpr uint32_t ReadyDeassertHoldMs{2};
-} // namespace LinkSync
 } // namespace AudioConfig
 
 volatile uint32_t g_debug_samples_in = 0;
@@ -91,11 +70,8 @@ TIM_HandleTypeDef htim3;
 __attribute__((aligned(32))) std::array<int16_t, AudioConfig::DMABufferSize>
     txBuffer;
 AudioRingBuffer<int16_t, AudioConfig::USBRingBufferSize> rxBuffer;
-volatile uint32_t gStreamLockAcquired{0};
-volatile uint32_t gDummyChunksWithoutLock{0};
-volatile uint32_t gRequestTxRestart{0};
-volatile uint32_t gH723ReadyWasAsserted{0};
-volatile uint32_t gUsbGainQ15{AudioConfig::VolumeCurve::Q15Unity};
+LinkSync::State gLinkSyncState{};
+volatile uint32_t gUsbGainQ15{VolumeCurve::Q15Unity};
 volatile uint32_t gUsbMute{0U};
 /* USER CODE END PV */
 
@@ -116,13 +92,6 @@ static void setF411Ready(bool active) {
                     active ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
-static void fillDummyPatternBuffer(uint32_t start, uint32_t end) {
-  for (uint32_t i = start; i + 1U < end; i += 2U) {
-    txBuffer[i] = AudioConfig::LinkSync::PatternWordLeft;
-    txBuffer[i + 1U] = AudioConfig::LinkSync::PatternWordRight;
-  }
-}
-
 static bool restartI2STxDma() {
   auto *pTx{reinterpret_cast<uint16_t *>(txBuffer.data())};
 
@@ -131,8 +100,9 @@ static bool restartI2STxDma() {
     return false;
   }
   // Hold READY low long enough for H723's 1ms SAI callback to observe disconnect.
-  HAL_Delay(AudioConfig::LinkSync::ReadyDeassertHoldMs);
-  fillDummyPatternBuffer(0, static_cast<uint32_t>(txBuffer.size()));
+  HAL_Delay(LinkSync::ReadyDeassertHoldMs);
+  LinkSync::fillDummyPattern(txBuffer.data(), 0U,
+                             static_cast<uint32_t>(txBuffer.size()));
   if (HAL_I2S_Transmit_DMA(&hi2s1, pTx,
                            static_cast<uint16_t>(txBuffer.size())) != HAL_OK) {
     return false;
@@ -141,89 +111,9 @@ static bool restartI2STxDma() {
   return true;
 }
 
-static float clamp01(float v) {
-  if (v < 0.0f) {
-    return 0.0f;
-  }
-  if (v > 1.0f) {
-    return 1.0f;
-  }
-  return v;
-}
-
-static uint32_t volumeDb256ToQ15(int16_t volDb256) {
-  int16_t clampedDb256 = volDb256;
-  if (clampedDb256 < AudioConfig::VolumeCurve::MinDb256) {
-    clampedDb256 = AudioConfig::VolumeCurve::MinDb256;
-  } else if (clampedDb256 > AudioConfig::VolumeCurve::MaxDb256) {
-    clampedDb256 = AudioConfig::VolumeCurve::MaxDb256;
-  }
-
-  const float rawDb = static_cast<float>(clampedDb256) / 256.0f;
-  const float normalized =
-      (rawDb - AudioConfig::VolumeCurve::MinDb) /
-      (AudioConfig::VolumeCurve::MaxDb - AudioConfig::VolumeCurve::MinDb);
-  const float shaped = powf(clamp01(normalized), AudioConfig::VolumeCurve::LiftGamma);
-  const float effectiveDb =
-      AudioConfig::VolumeCurve::MinDb +
-      (AudioConfig::VolumeCurve::MaxDb - AudioConfig::VolumeCurve::MinDb) * shaped;
-
-  const float gain = powf(10.0f, effectiveDb / 20.0f);
-  int32_t gainQ15 = static_cast<int32_t>(gain * static_cast<float>(AudioConfig::VolumeCurve::Q15Unity) + 0.5f);
-
-  if (gainQ15 < 0) {
-    gainQ15 = 0;
-  } else if (gainQ15 > static_cast<int32_t>(AudioConfig::VolumeCurve::Q15Max)) {
-    gainQ15 = static_cast<int32_t>(AudioConfig::VolumeCurve::Q15Max);
-  }
-
-  return static_cast<uint32_t>(gainQ15);
-}
-
-static int16_t scaleAndSaturateSampleQ15(int16_t sample, uint32_t gainQ15) {
-  int32_t scaled =
-      (static_cast<int32_t>(sample) * static_cast<int32_t>(gainQ15) +
-       AudioConfig::VolumeCurve::Q15RoundOffset) >>
-      AudioConfig::VolumeCurve::Q15Shift;
-
-  if (scaled > AudioConfig::VolumeCurve::AudioSampleMax) {
-    scaled = AudioConfig::VolumeCurve::AudioSampleMax;
-  } else if (scaled < AudioConfig::VolumeCurve::AudioSampleMin) {
-    scaled = AudioConfig::VolumeCurve::AudioSampleMin;
-  }
-
-  return static_cast<int16_t>(scaled);
-}
-
-static void resetLinkSyncState() {
-  gStreamLockAcquired = 0U;
-  gDummyChunksWithoutLock = 0U;
-  gRequestTxRestart = 1U;
-  rxBuffer.reset();
-}
-
-static bool updateStreamLockState(bool h723ReadyNow) {
-  if (!h723ReadyNow && gH723ReadyWasAsserted != 0U) {
-    resetLinkSyncState();
-  }
-
-  if (gStreamLockAcquired == 0U && h723ReadyNow) {
-    gStreamLockAcquired = 1U;
-    gDummyChunksWithoutLock = 0U;
-  }
-
-  gH723ReadyWasAsserted = h723ReadyNow ? 1U : 0U;
-  return gStreamLockAcquired != 0U;
-}
-
 static void renderDummyAudioBlock(uint32_t start, uint32_t end) {
-  ++gDummyChunksWithoutLock;
-  if (gDummyChunksWithoutLock >= AudioConfig::LinkSync::RetryChunksBeforeRestart) {
-    gDummyChunksWithoutLock = 0U;
-    gRequestTxRestart = 1U;
-  }
-
-  fillDummyPatternBuffer(start, end);
+  LinkSync::onDummyChunkRendered(gLinkSyncState);
+  LinkSync::fillDummyPattern(txBuffer.data(), start, end);
 }
 
 static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
@@ -236,7 +126,7 @@ static void renderUsbAudioBlock(uint32_t start, uint32_t end) {
   const uint32_t gainQ15 = (gUsbMute != 0U) ? 0U : gUsbGainQ15;
 
   for (uint32_t i = start, j = 0; i < end; ++i, ++j) {
-    txBuffer[i] = scaleAndSaturateSampleQ15(tempBuf[j], gainQ15);
+    txBuffer[i] = VolumeCurve::scaleAndSaturateQ15(tempBuf[j], gainQ15);
   }
 }
 
@@ -244,7 +134,14 @@ static void handleAudioBlock(uint32_t start, uint32_t end) {
   const bool h723ReadyNow = HAL_GPIO_ReadPin(H723_READY_IN_GPIO_Port,
                                              H723_READY_IN_Pin) == GPIO_PIN_SET;
 
-  if (!updateStreamLockState(h723ReadyNow)) {
+  bool shouldResetRxBuffer = false;
+  const bool locked = LinkSync::updateLockState(gLinkSyncState, h723ReadyNow,
+                                                shouldResetRxBuffer);
+  if (shouldResetRxBuffer) {
+    rxBuffer.reset();
+  }
+
+  if (!locked) {
     renderDummyAudioBlock(start, end);
     return;
   }
@@ -289,8 +186,9 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   setF411Ready(false);
-  HAL_Delay(AudioConfig::LinkSync::ReadyDeassertHoldMs);
-  fillDummyPatternBuffer(0, static_cast<uint32_t>(txBuffer.size()));
+  HAL_Delay(LinkSync::ReadyDeassertHoldMs);
+  LinkSync::fillDummyPattern(txBuffer.data(), 0U,
+                             static_cast<uint32_t>(txBuffer.size()));
 
   auto *pTx{reinterpret_cast<uint16_t *>(txBuffer.data())};
   if (HAL_I2S_Transmit_DMA(&hi2s1, pTx,
@@ -312,8 +210,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    if (gRequestTxRestart != 0U && gStreamLockAcquired == 0U) {
-      gRequestTxRestart = 0U;
+    if (LinkSync::consumeTxRestartRequest(gLinkSyncState)) {
       if (!restartI2STxDma()) {
         Error_Handler();
       }
@@ -504,7 +401,7 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 extern "C" {
 void setUsbVolumeDb256(int16_t volDb256) {
-  gUsbGainQ15 = volumeDb256ToQ15(volDb256);
+  gUsbGainQ15 = VolumeCurve::db256ToQ15(volDb256);
 }
 
 void setUsbMuteState(uint8_t mute) { gUsbMute = (mute != 0U) ? 1U : 0U; }
@@ -517,12 +414,12 @@ int32_t rxBufferGetAvailableFrames() {
   return static_cast<int32_t>(rxBuffer.getAvailableFrames());
 }
 void rxBufferWrite(int16_t *data, uint32_t length) {
-  if (gStreamLockAcquired == 0U) {
+  if (gLinkSyncState.streamLockAcquired == 0U) {
     return;
   }
 
-  rxBuffer.write(data, length);
-  g_debug_samples_in += length;
+  const size_t written = rxBuffer.write(data, length);
+  g_debug_samples_in += static_cast<uint32_t>(written);
 }
 void HAL_I2S_TxHalfCpltCallback(I2S_HandleTypeDef *hi2s) {
   if (hi2s == &hi2s1) {
