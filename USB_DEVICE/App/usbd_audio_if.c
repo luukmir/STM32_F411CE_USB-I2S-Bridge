@@ -269,7 +269,8 @@ static int8_t AUDIO_GetState_FS(void)
 void TransferComplete_CallBack_FS(void)
 {
   /* USER CODE BEGIN 7 */
-  USBD_AUDIO_Sync(&hUsbDeviceFS, AUDIO_OFFSET_FULL);
+  /* Unused: incoming USB audio packets are pushed directly into AudioRingBuffer
+     in AUDIO_PeriodicTC_FS without ST's legacy USBD_AUDIO_Sync ring. */
   /* USER CODE END 7 */
 }
 
@@ -280,7 +281,7 @@ void TransferComplete_CallBack_FS(void)
 void HalfTransfer_CallBack_FS(void)
 {
   /* USER CODE BEGIN 8 */
-  USBD_AUDIO_Sync(&hUsbDeviceFS, AUDIO_OFFSET_HALF);
+  /* Unused: see TransferComplete_CallBack_FS. */
   /* USER CODE END 8 */
 }
 
